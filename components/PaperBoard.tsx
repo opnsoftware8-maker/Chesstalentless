@@ -24,6 +24,7 @@ interface PaperBoardProps {
   selectedPalettePiece: PieceCode;
   selectedSquare: SquareCoord | null;
   bestMove: ParsedMove | null;
+  isBrilliantMove?: boolean;
   lastMove: { from: SquareCoord; to: SquareCoord } | null;
   onSquareClick: (coord: SquareCoord) => void;
   onMovePiece: (from: SquareCoord, to: SquareCoord) => void;
@@ -37,6 +38,7 @@ export function PaperBoard({
   selectedPalettePiece,
   selectedSquare,
   bestMove,
+  isBrilliantMove = false,
   lastMove,
   onSquareClick,
   onMovePiece,
@@ -95,6 +97,11 @@ export function PaperBoard({
     const wing2Y = tipY - uy * headLen - py * headWidth;
 
     const arrowPoints = `${tipX},${tipY} ${wing1X},${wing1Y} ${wing2X},${wing2Y}`;
+    const arrowColor = isBrilliantMove ? '#0d7377' : '#be261c';
+    const destVisualCol = flipped ? 7 - bestMove.toCoord.col : bestMove.toCoord.col;
+    const destVisualRow = flipped ? 7 - bestMove.toCoord.row : bestMove.toCoord.row;
+    const badgeX = destVisualCol * 100 + 82;
+    const badgeY = destVisualRow * 100 + 18;
 
     return (
       <svg
@@ -102,6 +109,7 @@ export function PaperBoard({
         className="pointer-events-none absolute inset-0 h-full w-full z-20"
         aria-hidden="true"
         data-testid="best-move-arrow"
+        data-brilliant={isBrilliantMove ? 'true' : 'false'}
       >
         <defs>
           <filter id="ink-arrow-shadow" x="-20%" y="-20%" width="140%" height="140%">
@@ -109,19 +117,19 @@ export function PaperBoard({
           </filter>
         </defs>
         <motion.g
-          key={bestMove.uci}
+          key={`${bestMove.uci}-${isBrilliantMove ? 'b' : 'n'}`}
           initial={{ opacity: 0, scale: 0.94 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
           style={{ transformOrigin: `${start.x}px ${start.y}px` }}
           filter="url(#ink-arrow-shadow)"
         >
-          {/* Ivory paper halo so the red arrow stays legible over black pieces */}
+          {/* Ivory paper halo so the ink arrow stays legible over black pieces */}
           <circle
             cx={start.x}
             cy={start.y}
             r="12"
-            fill="rgba(255, 253, 247, 0.85)"
+            fill="rgba(255, 253, 247, 0.88)"
             stroke="#fffdf7"
             strokeWidth="5"
           />
@@ -142,13 +150,13 @@ export function PaperBoard({
             strokeLinejoin="round"
           />
 
-          {/* Vermilion ink editorial arrow */}
+          {/* Editorial ink arrow (vermilion for best/attacking, deep teal for verified !! sacrifice) */}
           <circle
             cx={start.x}
             cy={start.y}
             r="11"
             fill="none"
-            stroke="#be261c"
+            stroke={arrowColor}
             strokeWidth="5"
           />
           <line
@@ -156,17 +164,41 @@ export function PaperBoard({
             y1={y1}
             x2={shaftEndX}
             y2={shaftEndY}
-            stroke="#be261c"
+            stroke={arrowColor}
             strokeWidth="11"
             strokeLinecap="round"
           />
           <polygon
             points={arrowPoints}
-            fill="#be261c"
-            stroke="#be261c"
+            fill={arrowColor}
+            stroke={arrowColor}
             strokeWidth="2"
             strokeLinejoin="round"
           />
+
+          {isBrilliantMove && (
+            <g>
+              <circle
+                cx={badgeX}
+                cy={badgeY}
+                r="20"
+                fill="#0d7377"
+                stroke="#fffdf7"
+                strokeWidth="4"
+              />
+              <text
+                x={badgeX}
+                y={badgeY + 7}
+                textAnchor="middle"
+                fill="#fffdf7"
+                fontSize="21"
+                fontWeight="700"
+                fontFamily="Georgia, serif"
+              >
+                !!
+              </text>
+            </g>
+          )}
         </motion.g>
       </svg>
     );
@@ -306,7 +338,11 @@ export function PaperBoard({
                     {(isBestFrom || isBestTo) && (
                       <span
                         className={`pointer-events-none absolute inset-0 ${
-                          isBestTo
+                          isBrilliantMove
+                            ? isBestTo
+                              ? 'bg-[#0d7377]/20 ring-2 ring-inset ring-[#0d7377]/75'
+                              : 'bg-[#0d7377]/14'
+                            : isBestTo
                             ? 'bg-[#be261c]/18 ring-2 ring-inset ring-[#be261c]/65'
                             : 'bg-[#be261c]/12'
                         }`}

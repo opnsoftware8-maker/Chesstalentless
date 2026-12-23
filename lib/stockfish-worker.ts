@@ -1,7 +1,9 @@
 import { type ParsedMove, parseUciMove } from './chess';
+import { type EngineCandidate } from './tactics';
 
 export interface EngineInfo {
   depth: number;
+  multipv: number;
   scoreType: 'cp' | 'mate';
   scoreValue: number; // relative to side to move
   pv: string[];
@@ -12,6 +14,7 @@ export interface EngineInfo {
 export interface EngineResult {
   bestMove: ParsedMove | null;
   info: EngineInfo | null;
+  candidates: EngineCandidate[];
   rawBestMove: string;
 }
 
@@ -21,15 +24,17 @@ export function parseUciInfo(line: string): EngineInfo | null {
   const scoreMatch = line.match(/\bscore\s+(cp|mate)\s+(-?\d+)/);
   if (!depthMatch || !scoreMatch) return null;
 
+  const multipvMatch = line.match(/\bmultipv\s+(\d+)/);
   const pvMatch = line.match(/\bpv\s+(.+)$/);
   const nodesMatch = line.match(/\bnodes\s+(\d+)/);
   const npsMatch = line.match(/\bnps\s+(\d+)/);
 
   return {
     depth: Number(depthMatch[1]),
+    multipv: multipvMatch ? Number(multipvMatch[1]) : 1,
     scoreType: scoreMatch[1] as 'cp' | 'mate',
     scoreValue: Number(scoreMatch[2]),
-    pv: pvMatch ? pvMatch[1].trim().split(/\s+/).slice(0, 6) : [],
+    pv: pvMatch ? pvMatch[1].trim().split(/\s+/).slice(0, 8) : [],
     nodes: nodesMatch ? Number(nodesMatch[1]) : undefined,
     nps: npsMatch ? Number(npsMatch[1]) : undefined,
   };
@@ -47,7 +52,8 @@ export class StockfishClient {
   private currentReject: ((reason: Error) => void) | null = null;
   private currentResolve: ((result: EngineResult) => void) | null = null;
   private currentInfo: EngineInfo | null = null;
-  private onProgress: ((info: EngineInfo) => void) | null = null;
+  private candidateMap = new Map<number, EngineCandidate>();
+  private onProgress: ((info: EngineInfo, candidates: EngineCandidate[]) => void) | null = null;
   private activeSearchId = 0;
 
   async init(): Promise<void> {
@@ -73,12 +79,16 @@ export class StockfishClient {
       }, 15000);
 
       const handleInitMessage = (event: MessageEvent) => {
-        const line = typeof event.data === 'string' ? event.data.trim() : String(event.data ?? '').trim();
+        const line =
+          typeof event.data === 'string'
+            ? event.data.trim()
+            : String(event.data ?? '').trim();
         if (!line) return;
 
         if (line === 'uciok') {
           uciOk = true;
           this.worker?.postMessage('setoption name Hash value 32');
+          this.worker?.postMessage('setoption name Skill Level value 20');
           this.worker?.postMessage('setoption name MultiPV value 1');
           this.worker?.postMessage('isready');
         } else if (line === 'readyok' && uciOk) {
@@ -107,14 +117,38 @@ export class StockfishClient {
   }
 
   private handleSearchMessage = (event: MessageEvent) => {
-    const line = typeof event.data === 'string' ? event.data.trim() : String(event.data ?? '').trim();
+    const line =
+      typeof event.data === 'string'
+        ? event.data.trim()
+        : String(event.data ?? '').trim();
     if (!line) return;
 
     const info = parseUciInfo(line);
     if (info) {
-      this.currentInfo = info;
+      if (info.pv.length > 0) {
+        const existing = this.candidateMap.get(info.multipv);
+        if (!existing || info.depth >= existing.depth) {
+          this.candidateMap.set(info.multipv, {
+            multipv: info.multipv,
+            depth: info.depth,
+            scoreType: info.scoreType,
+            scoreValue: info.scoreValue,
+            pv: info.pv,
+            nodes: info.nodes,
+            nps: info.nps,
+          });
+        }
+      }
+
+      if (info.multipv === 1) {
+        this.currentInfo = info;
+      }
+
       if (this.onProgress) {
-        this.onProgress(info);
+        const sorted = Array.from(this.candidateMap.values()).sort(
+          (a, b) => a.multipv - b.multipv
+        );
+        this.onProgress(this.currentInfo ?? info, sorted);
       }
       return;
     }
@@ -123,11 +157,15 @@ export class StockfishClient {
     if (rawBest && this.currentResolve) {
       const resolve = this.currentResolve;
       const latestInfo = this.currentInfo;
+      const candidates = Array.from(this.candidateMap.values()).sort(
+        (a, b) => a.multipv - b.multipv
+      );
       const bestMove = rawBest === '(none)' ? null : parseUciMove(rawBest);
       this.clearPending();
       resolve({
         bestMove,
         info: latestInfo,
+        candidates,
         rawBestMove: rawBest,
       });
     }
@@ -153,7 +191,10 @@ export class StockfishClient {
   async analyze(
     fen: string,
     depth: number,
-    onProgress?: (info: EngineInfo) => void
+    options?: {
+      multiPv?: number;
+      onProgress?: (info: EngineInfo, candidates: EngineCandidate[]) => void;
+    }
   ): Promise<EngineResult> {
     await this.init();
     if (!this.worker) {
@@ -164,9 +205,11 @@ export class StockfishClient {
       this.stop();
     }
 
+    const multiPv = Math.max(1, Math.min(8, options?.multiPv ?? 1));
     const searchId = ++this.activeSearchId;
     this.currentInfo = null;
-    this.onProgress = onProgress ?? null;
+    this.candidateMap.clear();
+    this.onProgress = options?.onProgress ?? null;
 
     return new Promise<EngineResult>((resolve, reject) => {
       if (searchId !== this.activeSearchId) {
@@ -177,6 +220,7 @@ export class StockfishClient {
       this.currentResolve = resolve;
       this.currentReject = reject;
 
+      this.worker?.postMessage(`setoption name MultiPV value ${multiPv}`);
       this.worker?.postMessage('ucinewgame');
       this.worker?.postMessage(`position fen ${fen}`);
       this.worker?.postMessage(`go depth ${depth}`);

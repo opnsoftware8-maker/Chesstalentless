@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Calculator,
   Eraser,
+  Flame,
   FlipVertical2,
   Hand,
   Loader2,
@@ -36,6 +37,12 @@ import {
   validateBoardForEngine,
 } from '@/lib/chess';
 import { type EngineInfo, StockfishClient } from '@/lib/stockfish-worker';
+import {
+  type EnginePlayStyle,
+  type TacticalEvaluation,
+  formatPvPreview,
+  selectBestCandidate,
+} from '@/lib/tactics';
 import { type BoardToolMode, PaperBoard } from './PaperBoard';
 import { ChessPiece } from './ChessPiece';
 
@@ -53,7 +60,7 @@ type DepthPreset = {
 const DEPTH_PRESETS: DepthPreset[] = [
   { label: 'เร็ว', depth: 10 },
   { label: 'แรง', depth: 14 },
-  { label: 'ลึก', depth: 18 },
+  { label: 'ลึก', depth: 16 },
 ];
 
 export function ChessWorkspace() {
@@ -68,9 +75,11 @@ export function ChessWorkspace() {
 
   // Stockfish 19 state
   const [depth, setDepth] = useState<number>(14);
+  const [playStyle, setPlayStyle] = useState<EnginePlayStyle>('aggressive');
   const [isCalculating, setIsCalculating] = useState(false);
   const [engineInfo, setEngineInfo] = useState<EngineInfo | null>(null);
   const [bestMove, setBestMove] = useState<ParsedMove | null>(null);
+  const [bestMoveEval, setBestMoveEval] = useState<TacticalEvaluation | null>(null);
   const [bestMoveTurn, setBestMoveTurn] = useState<Color>('w');
   const [bestMovePiece, setBestMovePiece] = useState<PieceCode | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -92,6 +101,7 @@ export function ChessWorkspace() {
       setIsCalculating(false);
     }
     setBestMove(null);
+    setBestMoveEval(null);
     setBestMovePiece(null);
     setEngineInfo(null);
     setErrorMsg(null);
@@ -237,33 +247,57 @@ export function ChessWorkspace() {
     setErrorMsg(null);
     setStatusNote(null);
     setBestMove(null);
+    setBestMoveEval(null);
     setBestMovePiece(null);
     setEngineInfo(null);
     setIsCalculating(true);
 
     const searchTurn = turn;
+    const searchStyle = playStyle;
+    const multiPv = searchStyle === 'aggressive' ? 5 : 1;
     const boardSnapshot = cloneBoard(board);
 
     try {
       const client = engineRef.current ?? new StockfishClient();
       engineRef.current = client;
 
-      const result = await client.analyze(validation.fen, depth, (info) => {
-        setEngineInfo(info);
+      const result = await client.analyze(validation.fen, depth, {
+        multiPv,
+        onProgress: (info, candidates) => {
+          setEngineInfo(info);
+          if (candidates.length > 0 && info.depth >= 6) {
+            const picked = selectBestCandidate(boardSnapshot, searchTurn, candidates, searchStyle);
+            if (picked) {
+              setBestMoveEval(picked);
+            }
+          }
+        },
       });
 
       if (result.info) {
         setEngineInfo(result.info);
       }
 
-      if (!result.bestMove) {
+      if (!result.bestMove && result.candidates.length === 0) {
         setStatusNote('ไม่มีตาเดินที่ถูกกติกาเหลืออยู่ (รุกจนหรืออับ)');
       } else {
-        setBestMove(result.bestMove);
-        setBestMoveTurn(searchTurn);
-        setBestMovePiece(
-          boardSnapshot[result.bestMove.fromCoord.row][result.bestMove.fromCoord.col]
+        const picked = selectBestCandidate(
+          boardSnapshot,
+          searchTurn,
+          result.candidates,
+          searchStyle
         );
+        const chosenMove = picked?.move ?? result.bestMove;
+        if (!chosenMove) {
+          setStatusNote('ไม่มีตาเดินที่ถูกกติกาเหลืออยู่ (รุกจนหรืออับ)');
+        } else {
+          setBestMove(chosenMove);
+          setBestMoveEval(picked);
+          setBestMoveTurn(searchTurn);
+          setBestMovePiece(
+            boardSnapshot[chosenMove.fromCoord.row][chosenMove.fromCoord.col]
+          );
+        }
       }
     } catch (err) {
       if (err instanceof Error && err.message === 'SEARCH_CANCELLED') {
@@ -293,15 +327,24 @@ export function ChessWorkspace() {
     setTurn(bestMoveTurn === 'w' ? 'b' : 'w');
     setSelectedSquare(null);
     setBestMove(null);
+    setBestMoveEval(null);
     setBestMovePiece(null);
     setEngineInfo(null);
     setStatusNote(null);
   };
 
-  const formattedEval = engineInfo
-    ? formatEvalScore(engineInfo.scoreType, engineInfo.scoreValue, bestMove ? bestMoveTurn : turn)
-    : null;
+  const activeScoreType = bestMoveEval?.candidate.scoreType ?? engineInfo?.scoreType;
+  const activeScoreValue = bestMoveEval?.candidate.scoreValue ?? engineInfo?.scoreValue;
+  const activeDepth = bestMoveEval?.candidate.depth ?? engineInfo?.depth;
+
+  const formattedEval =
+    activeScoreType !== undefined && activeScoreValue !== undefined
+      ? formatEvalScore(activeScoreType, activeScoreValue, bestMove ? bestMoveTurn : turn)
+      : null;
   const barPercent = formattedEval ? evalToBarPercent(formattedEval.whitePerspectiveCp) : 50;
+  const pvPreview = bestMoveEval?.candidate.pv?.length
+    ? formatPvPreview(bestMoveEval.candidate.pv, 5)
+    : '';
 
   return (
     <div className="min-h-screen w-full text-[#221f1c]">
@@ -355,6 +398,7 @@ export function ChessWorkspace() {
             selectedPalettePiece={selectedPalettePiece}
             selectedSquare={selectedSquare}
             bestMove={bestMove}
+            isBrilliantMove={Boolean(bestMoveEval?.isBrilliant)}
             lastMove={lastMove}
             onSquareClick={handleSquareClick}
             onMovePiece={handleMovePiece}
@@ -405,6 +449,47 @@ export function ChessWorkspace() {
               </div>
             </div>
 
+            {/* Style toggle: Normal vs Aggressive Breakthrough */}
+            <div
+              className="grid grid-cols-2 gap-1 p-1 bg-[#e2dbc9] border border-[#ccc3b2] rounded-sm"
+              role="group"
+              aria-label="สไตล์การคำนวณ"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayStyle('normal');
+                  clearAnalysis();
+                }}
+                aria-pressed={playStyle === 'normal'}
+                data-testid="style-normal"
+                className={`py-1.5 px-2 text-xs font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
+                  playStyle === 'normal'
+                    ? 'bg-[#faf7f0] text-[#221f1c] shadow-xs'
+                    : 'text-[#5d574f] hover:text-[#221f1c]'
+                }`}
+              >
+                ปกติ (แม่นสุด)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayStyle('aggressive');
+                  clearAnalysis();
+                }}
+                aria-pressed={playStyle === 'aggressive'}
+                data-testid="style-aggressive"
+                className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 text-xs font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
+                  playStyle === 'aggressive'
+                    ? 'bg-[#faf7f0] text-[#be261c] shadow-xs'
+                    : 'text-[#5d574f] hover:text-[#221f1c]'
+                }`}
+              >
+                <Flame className="h-3.5 w-3.5" />
+                <span>บุกดุ · เสียสละ</span>
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={handleCalculate}
@@ -418,7 +503,9 @@ export function ChessWorkspace() {
               {isCalculating ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>หยุดคำนวณ ({engineInfo ? `ลึก ${engineInfo.depth}/${depth}` : 'กำลังโหลด Stockfish...'})</span>
+                  <span>
+                    หยุดคำนวณ ({engineInfo ? `ลึก ${engineInfo.depth}/${depth}` : 'กำลังโหลด Stockfish...'})
+                  </span>
                 </>
               ) : (
                 <>
@@ -452,22 +539,58 @@ export function ChessWorkspace() {
               <div className="space-y-3 pt-1" data-testid="best-move-result">
                 <div className="flex items-end justify-between gap-3">
                   <div>
-                    <p className="text-[11px] text-[#5d574f]">
-                      {isCalculating ? 'กำลังประมวลผล...' : 'ตาแนะนำ (ชี้ลูกศรบนกระดาน)'}
+                    <p
+                      className={`text-[11px] font-medium ${
+                        bestMoveEval?.isBrilliant
+                          ? 'text-[#0d7377]'
+                          : 'text-[#5d574f]'
+                      }`}
+                      data-testid="tactical-tag"
+                    >
+                      {isCalculating
+                        ? bestMoveEval
+                          ? `กำลังค้นหา... · ${bestMoveEval.tagTh}`
+                          : 'กำลังประมวลผล...'
+                        : bestMoveEval?.tagTh ?? 'ตาแนะนำ (ชี้ลูกศรบนกระดาน)'}
                     </p>
                     {bestMove ? (
                       <div className="mt-0.5 flex items-center gap-2 text-[#221f1c]">
-                        <span className="font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#be261c]">
+                        <span
+                          className={`font-mono text-2xl font-semibold tabular-nums tracking-tight ${
+                            bestMoveEval?.isBrilliant
+                              ? 'text-[#0d7377]'
+                              : 'text-[#be261c]'
+                          }`}
+                        >
                           {bestMove.from}
                         </span>
-                        <ArrowRight className="h-5 w-5 text-[#be261c]" />
-                        <span className="font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#be261c]">
+                        <ArrowRight
+                          className={`h-5 w-5 ${
+                            bestMoveEval?.isBrilliant
+                              ? 'text-[#0d7377]'
+                              : 'text-[#be261c]'
+                          }`}
+                        />
+                        <span
+                          className={`font-mono text-2xl font-semibold tabular-nums tracking-tight ${
+                            bestMoveEval?.isBrilliant
+                              ? 'text-[#0d7377]'
+                              : 'text-[#be261c]'
+                          }`}
+                        >
                           {bestMove.to}
                         </span>
+                        {bestMoveEval?.isBrilliant && (
+                          <span className="font-display text-lg font-bold text-[#0d7377]">
+                            !!
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <p className="mt-0.5 font-mono text-lg font-medium text-[#5d574f] tabular-nums">
-                        {engineInfo?.pv[0]
+                        {bestMoveEval
+                          ? `${bestMoveEval.move.from} → ${bestMoveEval.move.to}`
+                          : engineInfo?.pv[0]
                           ? `${engineInfo.pv[0].slice(0, 2)} → ${engineInfo.pv[0].slice(2, 4)}`
                           : '...'}
                       </p>
@@ -485,11 +608,11 @@ export function ChessWorkspace() {
                   {formattedEval && (
                     <div className="text-right shrink-0">
                       <p className="text-[11px] text-[#5d574f]">
-                        คะแนน · ลึก {engineInfo?.depth}
+                        คะแนน · ลึก {activeDepth}
                       </p>
                       <p
                         className={`text-base font-semibold text-[#221f1c] ${
-                          engineInfo?.scoreType === 'mate'
+                          activeScoreType === 'mate'
                             ? 'font-sans'
                             : 'font-mono tabular-nums'
                         }`}
@@ -511,6 +634,13 @@ export function ChessWorkspace() {
                       style={{ width: `${barPercent}%` }}
                     />
                   </div>
+                )}
+
+                {pvPreview && !isCalculating && (
+                  <p className="text-[11px] text-[#5d574f] leading-relaxed">
+                    <span>แนวบุกต่อ: </span>
+                    <span className="font-mono text-[#221f1c]">{pvPreview}</span>
+                  </p>
                 )}
 
                 {bestMove && !isCalculating && (
