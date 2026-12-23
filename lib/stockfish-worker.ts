@@ -1,0 +1,194 @@
+import { type ParsedMove, parseUciMove } from './chess';
+
+export interface EngineInfo {
+  depth: number;
+  scoreType: 'cp' | 'mate';
+  scoreValue: number; // relative to side to move
+  pv: string[];
+  nodes?: number;
+  nps?: number;
+}
+
+export interface EngineResult {
+  bestMove: ParsedMove | null;
+  info: EngineInfo | null;
+  rawBestMove: string;
+}
+
+export function parseUciInfo(line: string): EngineInfo | null {
+  if (!line.startsWith('info ')) return null;
+  const depthMatch = line.match(/\bdepth\s+(\d+)/);
+  const scoreMatch = line.match(/\bscore\s+(cp|mate)\s+(-?\d+)/);
+  if (!depthMatch || !scoreMatch) return null;
+
+  const pvMatch = line.match(/\bpv\s+(.+)$/);
+  const nodesMatch = line.match(/\bnodes\s+(\d+)/);
+  const npsMatch = line.match(/\bnps\s+(\d+)/);
+
+  return {
+    depth: Number(depthMatch[1]),
+    scoreType: scoreMatch[1] as 'cp' | 'mate',
+    scoreValue: Number(scoreMatch[2]),
+    pv: pvMatch ? pvMatch[1].trim().split(/\s+/).slice(0, 6) : [],
+    nodes: nodesMatch ? Number(nodesMatch[1]) : undefined,
+    nps: npsMatch ? Number(npsMatch[1]) : undefined,
+  };
+}
+
+export function parseBestMoveLine(line: string): string | null {
+  const match = line.match(/^bestmove\s+(\S+)/);
+  if (!match) return null;
+  return match[1];
+}
+
+export class StockfishClient {
+  private worker: Worker | null = null;
+  private readyPromise: Promise<void> | null = null;
+  private currentReject: ((reason: Error) => void) | null = null;
+  private currentResolve: ((result: EngineResult) => void) | null = null;
+  private currentInfo: EngineInfo | null = null;
+  private onProgress: ((info: EngineInfo) => void) | null = null;
+  private activeSearchId = 0;
+
+  async init(): Promise<void> {
+    if (this.worker && this.readyPromise) {
+      return this.readyPromise;
+    }
+
+    if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+      throw new Error('เบราว์เซอร์ไม่รองรับการทำงานของ Web Worker');
+    }
+
+    this.worker = new Worker('/stockfish/stockfish-19-lite-single.js');
+
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      if (!this.worker) {
+        reject(new Error('ไม่สามารถสร้างเอนจีน Stockfish ได้'));
+        return;
+      }
+
+      let uciOk = false;
+      const timeout = window.setTimeout(() => {
+        reject(new Error('โหลดเอนจีน Stockfish ใช้เวลานานเกินไป'));
+      }, 15000);
+
+      const handleInitMessage = (event: MessageEvent) => {
+        const line = typeof event.data === 'string' ? event.data.trim() : String(event.data ?? '').trim();
+        if (!line) return;
+
+        if (line === 'uciok') {
+          uciOk = true;
+          this.worker?.postMessage('setoption name Hash value 32');
+          this.worker?.postMessage('setoption name MultiPV value 1');
+          this.worker?.postMessage('isready');
+        } else if (line === 'readyok' && uciOk) {
+          window.clearTimeout(timeout);
+          this.worker?.removeEventListener('message', handleInitMessage);
+          this.worker?.addEventListener('message', this.handleSearchMessage);
+          resolve();
+        }
+      };
+
+      this.worker.addEventListener('message', handleInitMessage);
+      this.worker.addEventListener('error', (err) => {
+        window.clearTimeout(timeout);
+        const msg = err.message || 'เกิดข้อผิดพลาดในการโหลดเอนจีน Stockfish 19';
+        reject(new Error(msg));
+        if (this.currentReject) {
+          this.currentReject(new Error(msg));
+          this.clearPending();
+        }
+      });
+
+      this.worker.postMessage('uci');
+    });
+
+    return this.readyPromise;
+  }
+
+  private handleSearchMessage = (event: MessageEvent) => {
+    const line = typeof event.data === 'string' ? event.data.trim() : String(event.data ?? '').trim();
+    if (!line) return;
+
+    const info = parseUciInfo(line);
+    if (info) {
+      this.currentInfo = info;
+      if (this.onProgress) {
+        this.onProgress(info);
+      }
+      return;
+    }
+
+    const rawBest = parseBestMoveLine(line);
+    if (rawBest && this.currentResolve) {
+      const resolve = this.currentResolve;
+      const latestInfo = this.currentInfo;
+      const bestMove = rawBest === '(none)' ? null : parseUciMove(rawBest);
+      this.clearPending();
+      resolve({
+        bestMove,
+        info: latestInfo,
+        rawBestMove: rawBest,
+      });
+    }
+  };
+
+  private clearPending() {
+    this.currentResolve = null;
+    this.currentReject = null;
+    this.onProgress = null;
+  }
+
+  stop(): void {
+    this.activeSearchId += 1;
+    if (this.worker) {
+      this.worker.postMessage('stop');
+    }
+    if (this.currentReject) {
+      this.currentReject(new Error('SEARCH_CANCELLED'));
+      this.clearPending();
+    }
+  }
+
+  async analyze(
+    fen: string,
+    depth: number,
+    onProgress?: (info: EngineInfo) => void
+  ): Promise<EngineResult> {
+    await this.init();
+    if (!this.worker) {
+      throw new Error('เอนจีน Stockfish ยังไม่พร้อมใช้งาน');
+    }
+
+    if (this.currentReject) {
+      this.stop();
+    }
+
+    const searchId = ++this.activeSearchId;
+    this.currentInfo = null;
+    this.onProgress = onProgress ?? null;
+
+    return new Promise<EngineResult>((resolve, reject) => {
+      if (searchId !== this.activeSearchId) {
+        reject(new Error('SEARCH_CANCELLED'));
+        return;
+      }
+
+      this.currentResolve = resolve;
+      this.currentReject = reject;
+
+      this.worker?.postMessage('ucinewgame');
+      this.worker?.postMessage(`position fen ${fen}`);
+      this.worker?.postMessage(`go depth ${depth}`);
+    });
+  }
+
+  terminate(): void {
+    this.stop();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.readyPromise = null;
+  }
+}
