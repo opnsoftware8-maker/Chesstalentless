@@ -1,4 +1,10 @@
 import { type ParsedMove, parseUciMove } from './chess';
+import {
+  DEFAULT_TIER_ID,
+  type EngineTier,
+  buildTierUciOptions,
+  getEngineTier,
+} from './engine-tiers';
 import { type EngineCandidate } from './tactics';
 
 export interface EngineInfo {
@@ -48,6 +54,7 @@ export function parseBestMoveLine(line: string): string | null {
 
 export class StockfishClient {
   private worker: Worker | null = null;
+  private workerPath: string | null = null;
   private readyPromise: Promise<void> | null = null;
   private currentReject: ((reason: Error) => void) | null = null;
   private currentResolve: ((result: EngineResult) => void) | null = null;
@@ -56,16 +63,32 @@ export class StockfishClient {
   private onProgress: ((info: EngineInfo, candidates: EngineCandidate[]) => void) | null = null;
   private activeSearchId = 0;
 
-  async init(): Promise<void> {
-    if (this.worker && this.readyPromise) {
+  async init(
+    targetPath = getEngineTier(DEFAULT_TIER_ID).workerPath,
+    onStatus?: (status: string) => void
+  ): Promise<void> {
+    if (this.worker && this.readyPromise && this.workerPath === targetPath) {
       return this.readyPromise;
+    }
+
+    // Switching engine binary (e.g. Lite <-> Full 95MB) cleanly replaces the worker
+    if (this.worker && this.workerPath !== targetPath) {
+      this.terminate();
     }
 
     if (typeof window === 'undefined' || typeof Worker === 'undefined') {
       throw new Error('เบราว์เซอร์ไม่รองรับการทำงานของ Web Worker');
     }
 
-    this.worker = new Worker('/stockfish/stockfish-19-lite-single.js');
+    const isFull = targetPath.includes('stockfish-19-single.js');
+    onStatus?.(
+      isFull
+        ? 'กำลังโหลด Stockfish 19 Full (95 MB)...'
+        : 'กำลังโหลด Stockfish 19 Lite...'
+    );
+
+    this.workerPath = targetPath;
+    this.worker = new Worker(targetPath);
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
       if (!this.worker) {
@@ -75,8 +98,14 @@ export class StockfishClient {
 
       let uciOk = false;
       const timeout = window.setTimeout(() => {
-        reject(new Error('โหลดเอนจีน Stockfish ใช้เวลานานเกินไป'));
-      }, 15000);
+        reject(
+          new Error(
+            isFull
+              ? 'โหลด Stockfish 19 Full (95 MB) นานเกินไป กรุณาลองเลือก "มาสเตอร์ · Lite เต็มกำลัง"'
+              : 'โหลดเอนจีน Stockfish ใช้เวลานานเกินไป'
+          )
+        );
+      }, isFull ? 60000 : 20000);
 
       const handleInitMessage = (event: MessageEvent) => {
         const line =
@@ -87,9 +116,6 @@ export class StockfishClient {
 
         if (line === 'uciok') {
           uciOk = true;
-          this.worker?.postMessage('setoption name Hash value 32');
-          this.worker?.postMessage('setoption name Skill Level value 20');
-          this.worker?.postMessage('setoption name MultiPV value 1');
           this.worker?.postMessage('isready');
         } else if (line === 'readyok' && uciOk) {
           window.clearTimeout(timeout);
@@ -102,7 +128,13 @@ export class StockfishClient {
       this.worker.addEventListener('message', handleInitMessage);
       this.worker.addEventListener('error', (err) => {
         window.clearTimeout(timeout);
-        const msg = err.message || 'เกิดข้อผิดพลาดในการโหลดเอนจีน Stockfish 19';
+        const msg =
+          err.message ||
+          (isFull
+            ? 'โหลด Stockfish 19 Full ไม่สำเร็จ กรุณาลองเลือก "มาสเตอร์ · Lite เต็มกำลัง"'
+            : 'เกิดข้อผิดพลาดในการโหลดเอนจีน Stockfish 19');
+        this.workerPath = null;
+        this.readyPromise = null;
         reject(new Error(msg));
         if (this.currentReject) {
           this.currentReject(new Error(msg));
@@ -177,6 +209,33 @@ export class StockfishClient {
     this.onProgress = null;
   }
 
+  private waitForReady(timeoutMs = 10000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (!this.worker) {
+        reject(new Error('เอนจีน Stockfish ยังไม่พร้อมใช้งาน'));
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        this.worker?.removeEventListener('message', onMsg);
+        reject(new Error('เอนจีนไม่ตอบสนอง'));
+      }, timeoutMs);
+
+      const onMsg = (event: MessageEvent) => {
+        const line =
+          typeof event.data === 'string'
+            ? event.data.trim()
+            : String(event.data ?? '').trim();
+        if (line === 'readyok') {
+          window.clearTimeout(timer);
+          this.worker?.removeEventListener('message', onMsg);
+          resolve();
+        }
+      };
+      this.worker.addEventListener('message', onMsg);
+      this.worker.postMessage('isready');
+    });
+  }
+
   stop(): void {
     this.activeSearchId += 1;
     if (this.worker) {
@@ -192,11 +251,14 @@ export class StockfishClient {
     fen: string,
     depth: number,
     options?: {
+      tier?: EngineTier;
       multiPv?: number;
+      onStatus?: (status: string) => void;
       onProgress?: (info: EngineInfo, candidates: EngineCandidate[]) => void;
     }
   ): Promise<EngineResult> {
-    await this.init();
+    const tier = options?.tier ?? getEngineTier(DEFAULT_TIER_ID);
+    await this.init(tier.workerPath, options?.onStatus);
     if (!this.worker) {
       throw new Error('เอนจีน Stockfish ยังไม่พร้อมใช้งาน');
     }
@@ -211,6 +273,20 @@ export class StockfishClient {
     this.candidateMap.clear();
     this.onProgress = options?.onProgress ?? null;
 
+    // Apply tier options cleanly before searching
+    for (const cmd of buildTierUciOptions(tier)) {
+      this.worker.postMessage(cmd);
+    }
+    this.worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+    this.worker.postMessage('ucinewgame');
+    await this.waitForReady();
+
+    if (searchId !== this.activeSearchId) {
+      throw new Error('SEARCH_CANCELLED');
+    }
+
+    options?.onStatus?.(`กำลังคำนวณ (${tier.flavor === 'full' ? 'Full' : 'Lite'})...`);
+
     return new Promise<EngineResult>((resolve, reject) => {
       if (searchId !== this.activeSearchId) {
         reject(new Error('SEARCH_CANCELLED'));
@@ -220,8 +296,6 @@ export class StockfishClient {
       this.currentResolve = resolve;
       this.currentReject = reject;
 
-      this.worker?.postMessage(`setoption name MultiPV value ${multiPv}`);
-      this.worker?.postMessage('ucinewgame');
       this.worker?.postMessage(`position fen ${fen}`);
       this.worker?.postMessage(`go depth ${depth}`);
     });
@@ -233,6 +307,7 @@ export class StockfishClient {
       this.worker.terminate();
       this.worker = null;
     }
+    this.workerPath = null;
     this.readyPromise = null;
   }
 }

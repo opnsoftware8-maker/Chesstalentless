@@ -36,6 +36,11 @@ import {
   pieceNameTh,
   validateBoardForEngine,
 } from '@/lib/chess';
+import {
+  DEFAULT_TIER_ID,
+  ENGINE_TIERS,
+  getEngineTier,
+} from '@/lib/engine-tiers';
 import { type EngineInfo, StockfishClient } from '@/lib/stockfish-worker';
 import {
   type EnginePlayStyle,
@@ -52,15 +57,12 @@ interface HistorySnapshot {
   lastMove: { from: SquareCoord; to: SquareCoord } | null;
 }
 
-type DepthPreset = {
-  label: string;
-  depth: number;
-};
+type DepthLevel = 'fast' | 'medium' | 'deep';
 
-const DEPTH_PRESETS: DepthPreset[] = [
-  { label: 'เร็ว', depth: 10 },
-  { label: 'แรง', depth: 14 },
-  { label: 'ลึก', depth: 16 },
+const DEPTH_LABELS: { key: DepthLevel; label: string }[] = [
+  { key: 'fast', label: 'เร็ว' },
+  { key: 'medium', label: 'แรง' },
+  { key: 'deep', label: 'ลึก' },
 ];
 
 export function ChessWorkspace() {
@@ -74,9 +76,11 @@ export function ChessWorkspace() {
   const [history, setHistory] = useState<HistorySnapshot[]>([]);
 
   // Stockfish 19 state
-  const [depth, setDepth] = useState<number>(14);
+  const [tierId, setTierId] = useState<string>(DEFAULT_TIER_ID);
+  const [depthLevel, setDepthLevel] = useState<DepthLevel>('medium');
   const [playStyle, setPlayStyle] = useState<EnginePlayStyle>('aggressive');
   const [isCalculating, setIsCalculating] = useState(false);
+  const [loadingStatus, setLoadingStatus] = useState<string | null>(null);
   const [engineInfo, setEngineInfo] = useState<EngineInfo | null>(null);
   const [bestMove, setBestMove] = useState<ParsedMove | null>(null);
   const [bestMoveEval, setBestMoveEval] = useState<TacticalEvaluation | null>(null);
@@ -84,6 +88,9 @@ export function ChessWorkspace() {
   const [bestMovePiece, setBestMovePiece] = useState<PieceCode | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  const selectedTier = getEngineTier(tierId);
+  const activeTargetDepth = selectedTier.depths[depthLevel];
 
   const engineRef = useRef<StockfishClient | null>(null);
 
@@ -251,9 +258,12 @@ export function ChessWorkspace() {
     setBestMovePiece(null);
     setEngineInfo(null);
     setIsCalculating(true);
+    setLoadingStatus(null);
 
     const searchTurn = turn;
     const searchStyle = playStyle;
+    const searchTier = selectedTier;
+    const targetDepth = searchTier.depths[depthLevel];
     const multiPv = searchStyle === 'aggressive' ? 5 : 1;
     const boardSnapshot = cloneBoard(board);
 
@@ -261,8 +271,12 @@ export function ChessWorkspace() {
       const client = engineRef.current ?? new StockfishClient();
       engineRef.current = client;
 
-      const result = await client.analyze(validation.fen, depth, {
+      const result = await client.analyze(validation.fen, targetDepth, {
+        tier: searchTier,
         multiPv,
+        onStatus: (msg) => {
+          setLoadingStatus(msg);
+        },
         onProgress: (info, candidates) => {
           setEngineInfo(info);
           if (candidates.length > 0 && info.depth >= 6) {
@@ -310,6 +324,7 @@ export function ChessWorkspace() {
       );
     } finally {
       setIsCalculating(false);
+      setLoadingStatus(null);
     }
   };
 
@@ -431,14 +446,14 @@ export function ChessWorkspace() {
                 role="group"
                 aria-label="ความลึกการคำนวณ"
               >
-                {DEPTH_PRESETS.map((preset) => (
+                {DEPTH_LABELS.map((preset) => (
                   <button
-                    key={preset.depth}
+                    key={preset.key}
                     type="button"
-                    onClick={() => setDepth(preset.depth)}
-                    aria-pressed={depth === preset.depth}
+                    onClick={() => setDepthLevel(preset.key)}
+                    aria-pressed={depthLevel === preset.key}
                     className={`px-2 py-1 text-[11px] font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
-                      depth === preset.depth
+                      depthLevel === preset.key
                         ? 'bg-[#faf7f0] text-[#221f1c] shadow-xs'
                         : 'text-[#5d574f] hover:text-[#221f1c]'
                     }`}
@@ -447,6 +462,35 @@ export function ChessWorkspace() {
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Engine Tier Selector (ranked strongest -> weaker) */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="engine-tier-select"
+                className="block text-[11px] font-medium text-[#5d574f]"
+              >
+                ระดับความแรงบอท (ไล่จากโหดสุด)
+              </label>
+              <select
+                id="engine-tier-select"
+                value={tierId}
+                onChange={(e) => {
+                  setTierId(e.target.value);
+                  clearAnalysis();
+                }}
+                data-testid="engine-tier-select"
+                className="w-full bg-[#faf7f0] border border-[#b9b09e] text-[#221f1c] text-xs font-medium px-3 py-2.5 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-[#be261c] cursor-pointer"
+              >
+                {ENGINE_TIERS.map((tier) => (
+                  <option key={tier.id} value={tier.id}>
+                    {tier.labelTh}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-[#5d574f]">
+                {selectedTier.shortDescTh} · เป้าหมายความลึก {activeTargetDepth}
+              </p>
             </div>
 
             {/* Style toggle: Normal vs Aggressive Breakthrough */}
@@ -504,7 +548,9 @@ export function ChessWorkspace() {
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>
-                    หยุดคำนวณ ({engineInfo ? `ลึก ${engineInfo.depth}/${depth}` : 'กำลังโหลด Stockfish...'})
+                    {engineInfo
+                      ? `หยุดคำนวณ (ลึก ${engineInfo.depth}/${activeTargetDepth})`
+                      : loadingStatus ?? 'กำลังโหลด Stockfish...'}
                   </span>
                 </>
               ) : (
