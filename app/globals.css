@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme inline {
-  --font-sans: var(--font-noto-thai), system-ui, sans-serif;
-  --font-display: var(--font-fraunces), var(--font-noto-thai), Georgia, serif;
-  --font-mono: var(--font-ibm-mono), ui-monospace, monospace;
+  --font-sans: "Noto Sans Thai", system-ui, sans-serif;
+  --font-display: "Fraunces", "Noto Sans Thai", Georgia, serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
 }
 
 :root {

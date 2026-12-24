@@ -1,27 +1,5 @@
 import type { Metadata } from 'next';
-import { Fraunces, IBM_Plex_Mono, Noto_Sans_Thai } from 'next/font/google';
 import './globals.css';
-
-const notoThai = Noto_Sans_Thai({
-  subsets: ['thai', 'latin'],
-  weight: ['400', '500', '600', '700'],
-  variable: '--font-noto-thai',
-  display: 'swap',
-});
-
-const fraunces = Fraunces({
-  subsets: ['latin'],
-  weight: ['600', '700'],
-  variable: '--font-fraunces',
-  display: 'swap',
-});
-
-const ibmMono = IBM_Plex_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-ibm-mono',
-  display: 'swap',
-});
 
 export const metadata: Metadata = {
   title: 'หมากรุกกระดาษ',
@@ -43,10 +21,19 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="th"
-      className={`${notoThai.variable} ${fraunces.variable} ${ibmMono.variable}`}
-    >
+    <html lang="th">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+          rel="preconnect"
+          href="https://fonts.gstatic.com"
+          crossOrigin="anonymous"
+        />
+        <link
+          rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Fraunces:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap"
+        />
+      </head>
       <body className="paper-canvas min-h-screen antialiased" suppressHydrationWarning>
         {children}
       </body>
